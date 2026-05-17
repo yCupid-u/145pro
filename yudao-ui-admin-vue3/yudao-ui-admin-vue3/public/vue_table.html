@@ -1,0 +1,55 @@
+  <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CSV Data Table</title>
+    <script src="https://cdn.jsdelivr.net/npm/vue@2"></script>
+    <style>
+        body {
+            font-family: sans-serif;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+        th, td {
+            border: 1px solid #ddd;
+            padding: 8px;
+            text-align: left;
+        }
+        th {
+            background-color: #f2f2f2;
+        }
+    </style>
+</head>
+<body>
+
+<div id="app">
+    <h1>CSV Data</h1>
+    <table>
+        <thead>
+            <tr>
+                <th v-for="column in columns">{{ column }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr v-for="row in rows">
+                <td v-for="column in columns">{{ row[column] }}</td>
+            </tr>
+        </tbody>
+    </table>
+</div>
+
+<script>
+new Vue({
+    el: '#app',
+    data: {
+        columns: ['Unnamed: 0', '电磁泄漏信号文件名', '电磁背景信号文件名', '信息信号功率(mW)', '噪声信号功率(mW)', '信噪比(dB)'],
+        rows: [{"Unnamed: 0":0,"电磁泄漏信号文件名":"Caputre_airplane_slice_0900","电磁背景信号文件名":"Caputre_airplane_slice_0900","信息信号功率(mW)":0.00000000071,"噪声信号功率(mW)":0.00000000224,"信噪比(dB)":-4.984823463},{"Unnamed: 0":1,"电磁泄漏信号文件名":"Caputre_airplane_slice_0901","电磁背景信号文件名":"Caputre_airplane_slice_0901","信息信号功率(mW)":0.000000000935,"噪声信号功率(mW)":0.00000000224,"信噪比(dB)":-3.793578874},{"Unnamed: 0":2,"电磁泄漏信号文件名":"Caputre_airplane_slice_0902","电磁背景信号文件名":"Caputre_airplane_slice_0902","信息信号功率(mW)":0.000000000614,"噪声信号功率(mW)":0.00000000224,"信噪比(dB)":-5.618846142},{"Unnamed: 0":3,"电磁泄漏信号文件名":"Caputre_airplane_slice_0903","电磁背景信号文件名":"Caputre_airplane_slice_0903","信息信号功率(mW)":0.00000000091,"噪声信号功率(mW)":0.00000000224,"信噪比(dB)":-3.909162559},{"Unnamed: 0":4,"电磁泄漏信号文件名":"Caputre_airplane_slice_0904","电磁背景信号文件名":"Caputre_airplane_slice_0904","信息信号功率(mW)":0.000000000612,"噪声信号功率(mW)":0.00000000224,"信噪比(dB)":-5.634716078}] // ... and so on for 500 rows
+    }
+})
+</script>
+
+</body>
+</html>

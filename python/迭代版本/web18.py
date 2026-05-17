@@ -1,0 +1,1777 @@
+# main.py
+# 版本 7.7: 优化 Rigol 示波器触发逻辑
+from collections import Counter
+import torch.nn.functional as F
+import uvicorn
+# 【新方法】1. 导入base64库
+import base64
+from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from typing import Dict, Any, List, Optional, Tuple, Literal
+import threading
+import time
+# --- 【修正 1】: 导入 datetime 类而不是整个模块 ---
+from datetime import datetime
+import os
+# --- 【修正 2】: 导入 lifespan 管理器 ---
+from contextlib import asynccontextmanager
+import asyncio
+
+# --- 新增 Rigol 示波器相关导入 ---
+
+import pyvisa
+
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+from pathlib import Path
+import logging
+
+# --- 导入 cam_interface 中的 Grad-CAM 相关函数和Pydantic模型
+from model.cam_interface import doSerialModel, doNetModel, doBfxModel, doVGAModel
+import jieba
+
+# --- 导入真实的设备API ---
+# 确保 smdevice 包存在或已正确配置
+try:
+    from smdevice.sm_api import *
+except ImportError:
+    # 允许在没有实际设备API的情况下运行，但会警告
+    print("警告: 无法导入 smdevice.sm_api。将使用模拟函数。")
+
+# --- 导入AI模型处理模块 ---
+try:
+    from layer1_classifier import Model, predict_single_cable_type, normalized, CABLE_TYPE_MAPPING
+    from serial_rec import SM, generate_serial_svg
+    from Recognize_bfx import BM as BfxModel, generate_bfx_svg
+    from Recognize_Network import NM as NetModel, generate_network_svg
+    # from your_vga_model_module import VM as VGAModel, generate_vga_svg # 如果有VGA模型，也要从对应模块导入
+except ImportError as e:
+    print(f"错误：无法导入AI模型处理模块或模型类: {e}。部分功能可能受限。")
+
+# --- [新功能] 导入 Neo4j 连接器 ---
+try:
+    from Neo4j import Neo4jConnector
+except ImportError:
+    print("严重错误: Neo4j.py 文件未找到，知识图谱功能将不可用。")
+    Neo4jConnector = None
+# --- 依赖的数据处理函数 ---
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.metrics import mean_squared_error
+
+
+def time2fft(data_I: np.ndarray, data_Q: np.ndarray):
+    """
+    将IQ时域数据转换为频谱数据。
+    """
+    if len(data_I) != len(data_Q):
+        min_len = min(len(data_I), len(data_Q))
+        data_I = data_I[:min_len]
+        data_Q = data_Q[:min_len]
+    data_complex = data_I + 1j * data_Q
+    data_fft = np.fft.fftshift(np.fft.fft(data_complex))
+    max_abs_fft = np.max(np.abs(data_fft))
+    if max_abs_fft == 0:
+        mag = np.full_like(data_fft, -200.0)
+    else:
+        mag = 20 * np.log10(np.abs(data_fft) / max_abs_fft) - 60
+    return np.round(mag, 2)
+
+
+# --- 日志配置 ---
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[logging.FileHandler("../capture_service.log"), logging.StreamHandler()]
+)
+logger = logging.getLogger(__name__)
+
+# --- 全局状态管理 ---
+TASK_MANAGER: Dict[str, Dict[str, Any]] = {}
+GLOBAL_DEVICE_HANDLE: int = -1
+MODELS: Dict[str, Any] = {}
+FEATURE_MODELS: Dict[str, Any] = {}
+KG_driver: Optional[Neo4jConnector] = None
+
+
+# 知识图谱
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 应用启动时执行
+    global KG_driver
+    try:
+        logger.info("正在加载并连接知识图谱...")
+        # 重要: 请将这里的连接信息替换为你的实际数据库信息
+        KG_driver = Neo4jConnector("bolt://localhost:7687", "neo4j", "123456")
+        logger.info("知识图谱连接成功。")
+    except Exception as e:
+        logger.error(f"知识图谱加载时发生严重错误: {e}", exc_info=True)
+        KG_driver = None
+
+    # 启动后台清理任务
+    asyncio.create_task(cleanup_old_tasks())
+
+    yield  # 应用在此处运行
+
+    # 应用关闭时执行
+    if KG_driver:
+        KG_driver.driver.close()
+        logger.info("已断开与知识图谱数据库的连接。")
+
+
+async def cleanup_old_tasks():
+    while True:
+        try:
+            current_time = datetime.now()
+            expired_tasks = [
+                task_id for task_id, info in task_status.items()
+                if "start_time" in info and (current_time - info["start_time"]).total_seconds() > 3600
+            ]
+
+            for task_id in expired_tasks:
+                del task_status[task_id]
+                logger.info(f"已清理过期任务: {task_id}")
+        except Exception as e:
+            logger.error(f"清理任务时发生错误: {e}", exc_info=True)
+
+        await asyncio.sleep(300)
+
+
+# --- FastAPI 应用实例 ---
+app = FastAPI(title="统一IQ信号智能分析服务", version="7.7", lifespan=lifespan)
+
+# --- 静态文件目录配置 ---
+OUTPUT_DIR = "../outputs"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+app.mount(f"/{OUTPUT_DIR}", StaticFiles(directory=OUTPUT_DIR), name="outputs")
+
+# --- 【修正点】新增中文介质到模型键的映射 ---
+MEDIUM_TO_MODEL_KEY = {
+    '串行通信线': 'serial',
+    '网线': 'net',
+    '被复线': 'bfx',
+    'vga线': 'vga'
+}
+
+# --- 模型路径定义 ---
+FE_MODEL_BASE_PATH = "../model/noise"
+MODEL_PATHS_FE = {
+    "serial": os.path.join(FE_MODEL_BASE_PATH, "SerialModel/com_model_epoch70_813.pth"),
+    "net": os.path.join(FE_MODEL_BASE_PATH, "NetModel/net_model_epoch512_813.pth"),
+    "bfx": os.path.join(FE_MODEL_BASE_PATH, "BfxModel/model_epoch47.pth"),
+    "vga": os.path.join(FE_MODEL_BASE_PATH, "VGAModel/vga_model_epoch64_813.pth"),
+}
+# --- 导入和加载AI模型 ---
+try:
+    logger.info("正在加载AI模型...")
+    # --- 第一层模型加载 ---
+    layer1_model = Model(num_class=4)
+    layer1_model.load_state_dict(torch.load("../model/813new4line.pt", map_location="cpu"))
+    layer1_model.eval()
+    MODELS['layer1_cable_type'] = layer1_model
+    logger.info("第一层分类模型 (4linesSort.pt) 加载成功!")
+
+    # --- 第二层模型加载 ---
+    serial_model = SM()
+    serial_model.load_state_dict(torch.load("../model/secondLayer/com/com_model8-3.pt", map_location="cpu"))
+    serial_model.eval()
+    MODELS['layer2_serial'] = serial_model
+    logger.info("串行线模型 (SE_5fold.pt) 加载成功!")
+
+    bfx_model = BfxModel()
+    bfx_model.load_state_dict(torch.load("../model/secondLayer/bfx/bfx_model_155pv8-3.pt", map_location="cpu"))
+    bfx_model.eval()
+    MODELS['layer2_bfx'] = bfx_model
+    logger.info("被复线模型 (BfxModel/SE_5fold_new.pt) 加载成功!")
+
+    net_model = NetModel()
+    net_model.load_state_dict(torch.load("../model/secondLayer/net/SE_5fold_new.pt", map_location="cpu"))
+    net_model.eval()
+    MODELS['layer2_network'] = net_model
+    logger.info("网线模型 (NetModel/SE_5fold_new.pt) 加载成功!")
+
+    # 加载特征提取（去噪）模型
+    for model_name, model_path in MODEL_PATHS_FE.items():
+        if os.path.exists(model_path):
+            FEATURE_MODELS[model_name] = torch.load(model_path, map_location="cpu")
+            FEATURE_MODELS[model_name].eval()
+            logger.info(f"特征提取模型 '{model_name}' ({model_path}) 加载成功!")
+        else:
+            logger.error(f"特征提取模型文件未找到: {model_path}")
+
+except Exception as e:
+    logger.error(f"模型加载时发生严重错误: {e}", exc_info=True)
+    if 'layer1_cable_type' not in MODELS:
+        MODELS['layer1_cable_type'] = None
+
+
+# ---------------------------------------------------------------------------
+# Rigol 示波器控制类 (新版，带时长控制和独立文件夹保存)
+# ---------------------------------------------------------------------------
+class RigolMSO8204:
+    """
+    用于控制 Rigol MSO8204 系列示波器的类。
+    封装了所有与设备交互的底层逻辑。
+    """
+
+    def __init__(self, ip='TCPIP0::192.168.1.10::INSTR', timeout=60000):
+        """
+        初始化控制器。
+        :param ip: 示波器的 VISA 资源地址。
+        :param timeout: VISA 操作的超时时间 (毫秒)。
+        """
+        self.ip = ip
+        self.scope = None
+        self.rm = None
+        self.timeout = timeout
+        self.sample_depth_map = {
+            '1k': 1e3, '10k': 1e4, '100k': 1e5, '1M': 1e6, '10M': 1e7,
+            '25M': 25e6, '50M': 5e7, '100M': 1e8, '125M': 125e6
+        }
+        # 定义数据保存的目录 (与 web18.py 保持一致)
+        self.save_directory = os.path.join(OUTPUT_DIR, "rigol_captures")
+        if not os.path.exists(self.save_directory):
+            os.makedirs(self.save_directory)
+            logger.info(f"创建 Rigol 数据保存目录: {self.save_directory}")
+
+    def device_open(self, ip: str):
+        """连接到示波器。"""
+        if self.scope is not None:
+            logger.info("设备已连接，无需重复连接。")
+            return "设备已连接，无需重复连接。"
+        try:
+            self.ip = ip
+            logger.info(f"正在尝试连接到: {self.ip}...")
+            self.rm = pyvisa.ResourceManager()
+            self.scope = self.rm.open_resource(self.ip)
+            self.scope.timeout = self.timeout
+            self.scope.write("*RST")
+            idn = self.scope.query("*IDN?")
+            logger.info(f"成功连接到示波器: {idn.strip()}")
+            return f"成功连接到示波器: {idn.strip()}"
+        except Exception as e:
+            self.scope = None
+            logger.error(f"连接示波器失败: {e}")
+            raise HTTPException(status_code=500, detail=f"连接示波器失败: {e}")
+
+    def storage_waveform(self, channel: Tuple[int, ...], sample_depth: str, sample_rate: float,
+                         filename: Optional[str] = None) -> Dict:
+        """
+        执行波形采集和存储的核心函数。
+        实际采集时长由 `sample_depth` 和 `sample_rate` 决定 (时长 = 深度 / 速率)。
+        """
+        if self.scope is None:
+            raise HTTPException(status_code=400, detail="设备未连接，请先调用 /connect 接口。")
+
+        try:
+            self.scope.write(":RUN")
+            self.scope.write("*CLS")
+            logger.info("执行自动设置 (AUTO)...")
+            self.scope.write(":AUTO")
+            time.sleep(5)  # 等待 AUTO 完成
+
+            actual_duration = self.sample_depth_map.get(sample_depth, 0) / sample_rate
+            logger.info(
+                f"配置采集参数: 存储深度={sample_depth}, 目标采样率={sample_rate / 1e6:.2f} MSa/s, 理论采集时长={actual_duration * 1e6:.2f} us")
+
+            self.scope.write(":ACQ:TYPE NORMal")
+            self.scope.write(f":ACQuire:MDEPth {sample_depth}")
+            sample_depth_int = self.sample_depth_map.get(sample_depth)
+            if sample_depth_int is None:
+                raise ValueError(f"不支持的存储深度: {sample_depth}")
+
+            scope_scale = sample_depth_int / sample_rate / 10
+            self.scope.write(f":TIMebase:MAIN:SCALe {scope_scale}")
+            self.scope.query("*OPC?")
+            time.sleep(1)
+
+            real_rate = float(self.scope.query(":ACQ:SRAT?"))
+            logger.info(f"初始时基设置后，实际采样率: {real_rate / 1e6:.2f} MSa/s")
+
+            # --- 优化采样率调整逻辑 ---
+            MAX_ADJUSTMENTS = 5
+            ACCEPTABLE_ERROR = 0.10  # 10%
+
+            for i in range(MAX_ADJUSTMENTS):
+                current_error = abs(real_rate - sample_rate) / sample_rate
+                if current_error <= ACCEPTABLE_ERROR:
+                    logger.info(f"当前采样率误差 ({current_error:.2%}) 在可接受范围内，停止调整。")
+                    break
+                logger.info(f"第 {i + 1}/{MAX_ADJUSTMENTS} 次微调采样率...")
+                ratio = real_rate / sample_rate
+                scope_scale *= ratio
+                self.scope.write(f":TIMebase:MAIN:SCALe {scope_scale}")
+                self.scope.query("*OPC?")
+                time.sleep(0.5)
+                real_rate = float(self.scope.query(":ACQ:SRAT?"))
+                logger.info(f"微调后，实际采样率: {real_rate / 1e6:.2f} MSa/s")
+            else:
+                logger.warning(f"达到最大调整次数，将使用当前最接近的采样率 ({real_rate / 1e6:.2f} MSa/s) 继续。")
+
+            # --- [修改点] 优化触发逻辑 ---
+            trigger_channel = channel[0]
+            logger.info(f"正在为通道 CHAN{trigger_channel} 设置自适应触发...")
+            self.scope.write(f":MEASure:SOURce CHAN{trigger_channel}")
+            self.scope.write(":TRIGger:MODE EDGE")
+            self.scope.write(f":TRIGger:EDGE:SOURce CHAN{trigger_channel}")
+
+            # 延时一小段时间以确保测量值更新
+            time.sleep(1)
+
+            try:
+                # 尝试读取 Vmax 和 Vmin 来设置一个智能的触发电平
+                v_max_str = self.scope.query(f":MEASure:ITEM? VMAX,CHAN{trigger_channel}")
+                v_min_str = self.scope.query(f":MEASure:ITEM? VMIN,CHAN{trigger_channel}")
+                v_max = float(v_max_str)
+                v_min = float(v_min_str)
+
+                # 检查测量值是否有效 (Rigol在无信号时可能返回 >9.9e+37)
+                if v_max > 1e30 or v_min < -1e30:
+                    logger.warning("测量到无效的 Vmax/Vmin 值，可能无有效信号。回退到使用通道偏移量作为触发电平。")
+                    trigger_level = float(self.scope.query(f":CHAN{trigger_channel}:OFFS?"))
+                else:
+                    trigger_level = (v_max + v_min) / 2.0
+
+                self.scope.write(f":TRIGger:EDGE:LEVel {trigger_level}")
+                logger.info(f"自适应触发电平设置为: {trigger_level:.4f} V (Vmax: {v_max:.4f}, Vmin: {v_min:.4f})")
+
+            except Exception as meas_e:
+                logger.warning(f"自动测量 Vmax/Vmin 失败 ({meas_e})。回退到使用通道偏移量作为触发电平。")
+                trigger_level = float(self.scope.query(f":CHAN{trigger_channel}:OFFS?"))
+                self.scope.write(f":TRIGger:EDGE:LEVel {trigger_level}")
+                logger.info(f"触发电平设置为通道偏移量: {trigger_level:.4f} V")
+
+            # --- 触发等待逻辑 ---
+            logger.info("启动单次采集 (SINGLE)，等待触发...")
+            self.scope.write(":SING")
+
+            timeout_seconds = 15
+            start_time = time.time()
+            while True:
+                trigger_status = self.scope.query(":TRIGger:STATus?").strip()
+                if trigger_status == "STOP":
+                    logger.info("触发成功，采集完成。")
+                    break
+                if time.time() - start_time > timeout_seconds:
+                    logger.warning("等待触发超时，尝试强制触发 (TFORce)。")
+                    self.scope.write(":TFORce")
+                    time.sleep(2)  # 等待强制触发完成
+                    trigger_status_after_force = self.scope.query(":TRIGger:STATus?").strip()
+                    if trigger_status_after_force == "STOP":
+                        logger.info("强制触发成功，采集完成。")
+                        break
+                    else:
+                        # 如果强制触发后状态依然不是STOP，则抛出异常
+                        raise TimeoutError(f"示波器触发失败。当前状态: {trigger_status_after_force}")
+                time.sleep(0.2)
+
+            results = {}
+            for ch in channel:
+                if ch not in (1, 2, 3, 4):
+                    raise ValueError(f"不支持的通道: {ch}")
+                logger.info(f"正在从通道 {ch} 读取数据...")
+                self.scope.write(f":WAV:SOUR CHAN{ch}")
+                self.scope.write(":WAV:MODE RAW")
+                self.scope.write(":WAV:FORM WORD")
+                points_to_read = int(sample_depth_int)
+                self.scope.write(f":WAVeform:POINts {points_to_read}")
+                data = self.scope.query_binary_values(":WAV:DATA?", datatype='h', is_big_endian=False,
+                                                      container=np.array)
+                logger.info(f"成功从通道 {ch} 读取 {len(data)} 个数据点。")
+                y_offset = float(self.scope.query(f":CHAN{ch}:OFFS?"))
+                y_ref = float(self.scope.query(":WAV:YREF?"))
+                y_inc = float(self.scope.query(":WAV:YINC?"))
+                v_array = (data - y_ref) * y_inc - y_offset
+                results[ch] = v_array
+
+            if not filename:
+                filename = f"waveform_{int(time.time())}"
+
+            if filename.lower().endswith('.csv'):
+                filename_base = filename[:-4]
+                output_filename = filename
+            else:
+                filename_base = filename
+                output_filename = f"{filename}.csv"
+
+            date_str = datetime.now().strftime('%Y%m%d')
+            folder_name = f"{filename_base}_{date_str}"
+            folder_path = os.path.join(self.save_directory, folder_name)
+            os.makedirs(folder_path, exist_ok=True)
+            logger.info(f"为本次采集创建了新的文件夹: {folder_path}")
+
+            full_path = os.path.join(folder_path, output_filename)
+
+            logger.info(f"正在将数据保存到文件: {full_path}")
+            output_data = np.column_stack(list(results.values()))
+            header = ','.join([f'CH{k}' for k in results.keys()])
+            np.savetxt(full_path, output_data, delimiter=",", header=header, comments='')
+
+            self.scope.write(":RUN")
+
+            return {
+                "file_path": str(Path(full_path).absolute()),
+                "channels_captured": [f"CH{k}" for k in results.keys()]
+            }
+
+        except Exception as e:
+            if self.scope:
+                self.scope.write(":RUN")
+            logger.error(f"示波器采集或数据处理失败: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"示波器采集或数据处理失败: {e}")
+
+    def device_close(self):
+        """关闭与示波器的连接。"""
+        if self.scope:
+            self.scope.close()
+            self.scope = None
+            logger.info("已关闭示波器资源。")
+        if self.rm:
+            self.rm.close()
+            self.rm = None
+            logger.info("已关闭 VISA 资源管理器。")
+        return "已关闭示波器连接。"
+
+
+RIGOL_DEVICE_INSTANCE = RigolMSO8204() if pyvisa else None
+
+
+# ---------------------------------------------------------------------------
+# Pydantic 模型定义
+# ---------------------------------------------------------------------------
+class BatchRequest(BaseModel):
+    iq_file_paths: List[str]
+
+
+class Layer1ResponseItem(BaseModel):
+    file_path: str
+    total_slices: int
+    final_prediction: str
+    type_counts: Dict[str, int]
+    error: str = ""
+
+
+class Layer2Response(BaseModel):
+    svg_content: str
+    message: str
+
+
+class FeatureExtractRequest(BaseModel):
+    file_path: str
+    medium: str
+    scale_factor: Optional[float] = None
+    win_size: Optional[int] = None
+
+
+class FeatureExtractResponse(BaseModel):
+    status: str
+    message: str
+    file_path: str
+    medium: str
+    win_size: int
+    data_length: int
+    feature_count: int
+    features: List[List[float]]
+
+
+class MediumFeatureResponse(BaseModel):
+    status: str
+    message: str
+    file_path: str
+    medium: str
+    selected_features: List[str]
+    feature_values: List[List[float]]
+
+
+class SignalData(BaseModel):
+    data: List[float]
+    length: int
+
+
+class FeatureExtractionRequest(BaseModel):
+    modelType: str = Field(..., description="模型类型: serial, net, bfx, vga")
+    filePath: str = Field(..., description="待分析的CSV文件路径")
+
+
+class MetricsData(BaseModel):
+    snr: float = Field(..., description="信噪比 (Signal-to-Noise Ratio)")
+    mse: float = Field(..., description="均方误差 (Mean Squared Error)")
+    psnr: float = Field(..., description="峰值信噪比 (Peak Signal-to-Noise Ratio)")
+    si_sdr: float = Field(..., description="尺度不变信噪比 (Scale-Invariant Signal-to-Distortion Ratio)")
+
+
+class MetricsComparison(BaseModel):
+    before: MetricsData = Field(..., description="处理前指标")
+    after: MetricsData = Field(..., description="处理后指标")
+
+
+class FeatureExtractionResult(BaseModel):
+    input_signal: SignalData = Field(..., description="输入的带噪信号")
+    extracted_feature: SignalData = Field(..., description="提取/去噪后的特征信号")
+    original_signal: SignalData = Field(..., description="原始参考信号")
+    metrics: MetricsComparison = Field(..., description="处理前后的性能指标对比")
+
+
+class FeatureExtractionResponse(BaseModel):
+    status: str = "success"
+    message: str
+    modelType: str
+    result: FeatureExtractionResult
+
+
+class GradCAMResult(BaseModel):
+    input_signal: SignalData
+    original_signal: SignalData
+    cam_curve: SignalData
+
+
+class GradCAMRequest(BaseModel):
+    filePath: str
+    modelType: str
+
+
+class GradCAMResponse(BaseModel):
+    status: str
+    message: str
+    modelType: str
+    result: Optional[GradCAMResult] = None
+
+
+class RigolConnectionRequest(BaseModel):
+    ip: str = Field(default='TCPIP0::192.168.1.10::INSTR', description="示波器的 VISA 资源地址")
+
+
+class RigolCaptureRequest(BaseModel):
+    channel: Tuple[int, ...] = Field(..., description="要采集的通道元组，例如 (1,) 或 (1, 2)")
+    sample_rate: float = Field(..., gt=0, description="目标采样率 (Hz)，例如 250e6 (表示 250 MSa/s)")
+    duration_s: Optional[float] = Field(None, gt=0,
+                                        description="目标采集时长 (秒)。如果提供此参数，程序将自动计算并选择合适的存储深度，此时将忽略传入的 sample_depth。")
+    sample_depth: Optional[Literal['1k', '10k', '100k', '1M', '10M', '25M', '50M', '100M', '125M']] = Field(None,
+                                                                                                            description="存储深度。如果在请求中未提供 duration_s，则此字段为必填。")
+    filename: Optional[str] = Field(None, description="用于保存波形数据的 CSV 文件名 (不含扩展名)")
+    signalType: Optional[str] = Field(None, alias="signal_type")
+    medium: Optional[str] = Field(None)
+    signalParamValue: Optional[str] = Field(None, alias="signal_param_value")
+
+
+class CaptureParams(BaseModel):
+    center_freq: float
+    sample_rate: float
+    bandwidth: float
+    duration_s: float
+    reference_level: float
+    filename: str
+    medium: str
+    signal_type: str
+    base_dir: str = "../iq_data"
+    decimation: Optional[int] = None
+    device_sample_rate: Optional[float] = None
+    scale_factor: Optional[float] = None
+
+
+class FileMetadata(BaseModel):
+    file_path: str
+    file_size: int
+    sample_count: int
+
+
+MODEL_PROCESSORS = {
+    "serial": doSerialModel,
+    "net": doNetModel,
+    "bfx": doBfxModel,
+    "vga": doVGAModel
+}
+
+
+def normalize(data):
+    data = data.astype(np.float32)
+    y = data - np.mean(data)
+    max_val = np.max(np.abs(y))
+    return y / max_val if max_val > 0 else y
+
+
+def split(data, sample_length=10000):
+    result_data = []
+    num_segments = len(data) // sample_length
+    for i in range(num_segments):
+        start_idx = i * sample_length
+        end_idx = (i + 1) * sample_length
+        result_data.append(data[start_idx:end_idx])
+    return np.array(result_data)
+
+
+def concatenate(denoised_data):
+    if len(denoised_data) == 0: return np.array([])
+    return np.concatenate(denoised_data, axis=0).flatten()
+
+
+def denoise_with_model(split_data, model: torch.nn.Module):
+    denoised_data = []
+    for segment in split_data:
+        segment_tensor = torch.from_numpy(segment).unsqueeze(0).unsqueeze(0).to(torch.float32)
+        with torch.no_grad():
+            denoised_segment = model(segment_tensor)
+        denoised_data.append(denoised_segment.cpu().numpy().squeeze())
+    return denoised_data
+
+
+def data_feature(data_time, win_size):
+    win_num = len(data_time) // win_size
+    feature_list = []
+    for i in range(win_num):
+        data = data_time[i * win_size: (i + 1) * win_size]
+        s = pd.Series(data)
+        df_mean = data.mean()
+        df_var = data.var()
+        df_skew = s.skew()
+        df_kurt = s.kurt()
+        df_std = data.std()
+        df_rms = np.sqrt(pow(df_mean, 2) + pow(df_std, 2))
+        df_RMSA = ((np.sqrt(abs(data))).mean()) ** 2
+        df_arv = (abs(data)).mean()
+        df_VPP = max(data) - min(data)
+        df_Formfactor = df_rms / df_arv if df_arv != 0 else 0
+        df_Peakfactor = max(data) / df_rms if df_rms != 0 else 0
+        df_Clearancefactor = df_VPP / df_RMSA if df_RMSA != 0 else 0
+        df_Impulsefactor = max(data) / df_arv if df_arv != 0 else 0
+        feature_list.append([df_mean, df_var, df_skew, df_kurt, df_std, df_rms, df_RMSA, df_arv, df_VPP,
+                             df_Formfactor, df_Peakfactor, df_Clearancefactor, df_Impulsefactor])
+    return np.array(feature_list)
+
+
+def si_sdr(ref, est):
+    ref_energy = np.sum(ref ** 2)
+    if ref_energy == 0: return 0.0
+    alpha = np.sum(est * ref) / ref_energy
+    target = alpha * ref
+    noise = est - target
+    noise_energy = np.sum(noise ** 2)
+    return 10 * np.log10(np.sum(target ** 2) / noise_energy) if noise_energy > 0 else 100.0
+
+
+def calculate_metrics(noisy, clean, denoised):
+    mse_before = mean_squared_error(clean, noisy)
+    mse_after = mean_squared_error(clean, denoised)
+    sum_sq_err_before = np.sum((noisy - clean) ** 2)
+    sum_sq_err_after = np.sum((denoised - clean) ** 2)
+    sum_sq_clean = np.sum(clean ** 2)
+    return {
+        'before': {'snr': 10 * np.log10(sum_sq_clean / sum_sq_err_before) if sum_sq_err_before > 0 else 100.0,
+                   'mse': mse_before,
+                   'psnr': 20 * np.log10(np.max(np.abs(clean)) / np.sqrt(mse_before)) if mse_before > 0 else 100.0,
+                   'si_sdr': si_sdr(clean, noisy)},
+        'after': {'snr': 10 * np.log10(sum_sq_clean / sum_sq_err_after) if sum_sq_err_after > 0 else 100.0,
+                  'mse': mse_after,
+                  'psnr': 20 * np.log10(np.max(np.abs(clean)) / np.sqrt(mse_after)) if mse_after > 0 else 100.0,
+                  'si_sdr': si_sdr(clean, denoised)}
+    }
+
+
+def downsample_data(data: np.ndarray, max_points: int = 2000) -> np.ndarray:
+    if len(data) > max_points:
+        logger.info(f"数据降采样：将 {len(data)} 个点降至 {max_points} 个点。")
+        indices = np.linspace(0, len(data) - 1, max_points, dtype=int)
+        return data[indices]
+    return data
+
+
+def get_device_config_for_rate(target_rate: float) -> (int, int):
+    target_rate_int = int(target_rate)
+    NATIVE_BASE_RATE = 200e6
+    LTE_BASE_RATE = 122.88e6
+
+    if target_rate_int == 30720000:
+        decimation = int(round(LTE_BASE_RATE / target_rate))
+        logger.info(f"匹配到 30.72 MS/s -> 使用 LTE 基础速率模式, 抽取值为 {decimation}")
+        return SM_IQ_STREAM_SAMPLE_RATE_LTE, decimation
+    else:
+        decimation = int(round(NATIVE_BASE_RATE / target_rate))
+        logger.info(f"匹配到 {target_rate / 1e6} MS/s -> 使用 NATIVE 基础速率模式, 抽取值为 {decimation}")
+        return SM_IQ_STREAM_SAMPLE_RATE_NATIVE, decimation
+
+
+def save_iq_data(iq_data: np.ndarray, params: CaptureParams):
+    dir_path = Path(
+        params.base_dir) / f"sm200c_iq_{params.filename}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    dir_path.mkdir(parents=True, exist_ok=True)
+    file_path = dir_path / f"iq_capture_{params.filename}.iq"
+    try:
+        with open(file_path, 'wb') as f:
+            iq_data.tofile(f)
+        file_size_bytes = file_path.stat().st_size
+        sample_count = len(iq_data)
+        logger.info(f"IQ 数据保存成功! 路径: {file_path}, 大小: {file_size_bytes / (1024 * 1024):.2f} MB")
+        return {
+            "file_path": str(file_path.absolute()),
+            "file_size": file_size_bytes,
+            "sample_count": sample_count,
+            "scale_factor": params.scale_factor,
+            "sample_rate": params.device_sample_rate,
+        }
+    except Exception as e:
+        logger.error(f"保存IQ数据时出错: {e}")
+        raise e
+
+
+def save_iq_slices(base_iq_data: np.ndarray, params: CaptureParams) -> List[FileMetadata]:
+    SLICE_LENGTH = 500000
+    num_slices = len(base_iq_data) // SLICE_LENGTH
+
+    if num_slices == 0:
+        logger.warning(f"采集到的总样本数({len(base_iq_data)})不足一个切片(500,000)，不保存任何文件。")
+        return []
+
+    metadata_list = []
+    parent_dir_path = Path(params.base_dir) / f"{params.filename}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    parent_dir_path.mkdir(parents=True, exist_ok=True)
+
+    logger.info(f"开始切片保存，总样本数: {len(base_iq_data)}，将生成 {num_slices} 个文件。")
+
+    for i in range(num_slices):
+        start_index = i * SLICE_LENGTH
+        end_index = start_index + SLICE_LENGTH
+        slice_data = base_iq_data[start_index:end_index]
+        slice_filename = f"slice_{i:04d}.iq"
+        file_path = parent_dir_path / slice_filename
+
+        try:
+            with open(file_path, 'wb') as f:
+                slice_data.tofile(f)
+            file_size_bytes = file_path.stat().st_size
+            metadata_list.append(FileMetadata(
+                file_path=str(file_path.absolute()),
+                file_size=file_size_bytes,
+                sample_count=len(slice_data)
+            ))
+        except Exception as e:
+            logger.error(f"保存切片 {i} 到 {file_path} 时出错: {e}")
+            continue
+
+    logger.info(f"所有切片保存成功！共 {len(metadata_list)} 个文件。")
+    return metadata_list
+
+
+def capture_worker(task_id: str, params: CaptureParams):
+    global TASK_MANAGER, GLOBAL_DEVICE_HANDLE
+    stop_event = TASK_MANAGER[task_id]['stop_event']
+    handle = GLOBAL_DEVICE_HANDLE
+
+    try:
+        if handle == -1:
+            raise Exception("设备未连接或句柄无效。请先连接设备。")
+
+        logger.info(f"[任务 {task_id}] 开始配置采集参数...")
+        base_rate_mode, calculated_decimation = get_device_config_for_rate(params.sample_rate)
+        params.decimation = calculated_decimation
+
+        status_result = sm_set_IQ_base_sample_rate(handle, base_rate_mode)
+        if status_result.get('status', -1) != 0:
+            raise Exception(f"设置基础采样率模式失败: {status_result}")
+
+        status_result = sm_set_IQ_sample_rate(handle, params.decimation)
+        if status_result.get('status', -1) != 0:
+            raise Exception(f"设置抽取值失败: {status_result}")
+
+        sm_set_IQ_center_freq(handle, params.center_freq)
+        sm_set_IQ_bandwidth(handle, SM_TRUE, params.bandwidth)
+        sm_set_ref_level(handle, params.reference_level)
+        sm_configure(handle, SM_MODE_IQ_STREAMING)
+
+        iq_params_status = sm_get_IQ_parameters(handle)
+        device_actual_sample_rate = iq_params_status.get("sample_rate", 0.0)
+        if device_actual_sample_rate <= 0:
+            raise Exception("无法获取设备实际采样率，任务中止。")
+        params.device_sample_rate = device_actual_sample_rate
+
+        total_samples = int(params.duration_s * device_actual_sample_rate)
+        logger.info(
+            f"任务时长: {params.duration_s}s, 实际采样率: {device_actual_sample_rate / 1e6:.2f}MHz, 总计需采集 {total_samples} 个样本。")
+
+        if total_samples < 500000:
+            logger.warning(f"总样本数({total_samples})不足一个切片(500,000)，将不会生成任何文件。")
+
+        iq_correction_status = sm_get_IQ_correction(handle)
+        params.scale_factor = iq_correction_status.get("scale", 1.0)
+
+        all_iq_data_chunks = []
+        collected_samples = 0
+        chunk_size = min(total_samples, 1000000)
+
+        while collected_samples < total_samples:
+            if stop_event.is_set():
+                TASK_MANAGER[task_id].update({'status': 'stopped', 'message': '任务已被用户手动停止。'})
+                return
+
+            samples_to_capture = min(chunk_size, total_samples - collected_samples)
+            if samples_to_capture <= 0: break
+
+            result = sm_get_IQ(handle, samples_to_capture, 0, False)
+            if result.get("status") != 0:
+                raise Exception(f"获取IQ数据失败: {result.get('message')}")
+
+            iq_chunk_corrected = result["iq_buf"] * params.scale_factor
+            all_iq_data_chunks.append(iq_chunk_corrected)
+
+            collected_samples += len(iq_chunk_corrected)
+            progress = int((collected_samples / total_samples) * 100) if total_samples > 0 else 100
+            TASK_MANAGER[task_id].update({'progress': progress, 'message': f"采集中... {progress}%"})
+
+        all_files_metadata = []
+        if all_iq_data_chunks:
+            final_iq_data = np.concatenate(all_iq_data_chunks)
+            all_files_metadata = save_iq_slices(final_iq_data, params)
+
+        completion_data = {
+            'status': 'completed',
+            'progress': 100,
+            'message': f'采集成功完成，共生成 {len(all_files_metadata)} 个切片文件。',
+            'files': [meta.model_dump() for meta in all_files_metadata],
+            'sample_rate': params.device_sample_rate,
+            'scale_factor': params.scale_factor
+        }
+        TASK_MANAGER[task_id].update(completion_data)
+
+    except Exception as e:
+        error_msg = f"采集过程中发生错误: {e}"
+        logger.error(f"[任务 {task_id}] {error_msg}", exc_info=True)
+        TASK_MANAGER[task_id].update({'status': 'failed', 'message': error_msg})
+    finally:
+        logger.info(f"[任务 {task_id}] 采集线程已结束。")
+
+
+# def process_feature_extraction(file_path: str, model: torch.nn.Module):
+#     if not os.path.exists(file_path): raise FileNotFoundError(f"数据文件不存在: {file_path}")
+#
+#     PROCESSING_PERCENTAGE = 0.1
+#     MAX_ROWS_TO_ESTIMATE = 500000
+#     try:
+#         total_rows = sum(1 for _ in open(file_path)) - 1
+#         rows_to_read = int(total_rows * PROCESSING_PERCENTAGE)
+#     except Exception:
+#         total_rows = "未知（估算）"
+#         rows_to_read = MAX_ROWS_TO_ESTIMATE
+#
+#     rows_to_read = max(rows_to_read, 10000)
+#     rows_to_read = min(rows_to_read, MAX_ROWS_TO_ESTIMATE)
+#
+#     logger.info(f"智能读取: 准备从文件头部读取 {rows_to_read} 行 (总行数: {total_rows})。")
+#     try:
+#         data = pd.read_csv(file_path, usecols=[0, 1], nrows=rows_to_read)
+#         data_col0, data_col1 = np.array(data.iloc[:, 0]), np.array(data.iloc[:, 1])
+#     except Exception as e:
+#         raise ValueError(f"读取或解析CSV文件失败: {e}")
+#
+#     noisy, original = normalize(data_col0), normalize(data_col1)
+#     split_data = np.array(split(noisy))
+#     if split_data.size == 0: raise ValueError(f"读取的数据不足以进行处理（少于10000个点）。")
+#
+#     denoised_segments = denoise_with_model(split_data, model)
+#     denoised = concatenate(denoised_segments)
+#
+#     final_len = len(denoised)
+#     metrics = calculate_metrics(noisy[:final_len], original[:final_len], denoised)
+#
+#     downsampled_input = downsample_data(noisy[:final_len])
+#     downsampled_feature = downsample_data(denoised)
+#     downsampled_original = downsample_data(original[:final_len])
+#
+#     return {
+#         "input_signal": downsampled_input,
+#         "extracted_feature": downsampled_feature,
+#         "original_signal": downsampled_original,
+#         "metrics": metrics
+#     }
+
+
+# --- API Endpoints ---
+
+def process_feature_extraction(file_path: str, model: torch.nn.Module, rows_to_process: int = -1):
+    """
+    对给定的CSV文件进行特征提取（去噪）。
+
+    Args:
+        file_path (str): CSV文件的路径。
+        model (torch.nn.Module): 用于去噪的PyTorch模型。
+        rows_to_process (int, optional): 要处理的行数。
+                                         -1 (默认) 表示处理所有行。
+                                         正整数 N 表示处理文件开头的N行。
+    """
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"数据文件不存在: {file_path}")
+
+    # --- 新的、更灵活的行数读取逻辑 ---
+    nrows_param = None  # pandas中nrows=None表示读取所有行
+    if rows_to_process > 0:
+        nrows_param = rows_to_process
+        logger.info(f"准备从文件 '{os.path.basename(file_path)}' 读取指定的 {rows_to_process} 行。")
+    elif rows_to_process == -1:
+        logger.info(f"准备从文件 '{os.path.basename(file_path)}' 读取所有行。")
+    else:
+        raise ValueError("rows_to_process 必须是-1（代表全部）或一个正整数。")
+
+    try:
+        data = pd.read_csv(file_path, usecols=[0, 1], nrows=nrows_param)
+        logger.info(f"成功读取 {len(data)} 行数据。")
+        data_col0, data_col1 = np.array(data.iloc[:, 0]), np.array(data.iloc[:, 1])
+    except Exception as e:
+        raise ValueError(f"读取或解析CSV文件失败: {e}")
+
+    # 假设 split 函数的 sample_length=10000
+    noisy, original = normalize(data_col0), normalize(data_col1)
+    split_data = np.array(split(noisy, sample_length=10000))
+
+    if split_data.size == 0:
+        raise ValueError(f"读取的数据不足以进行处理（少于10000个点）。")
+
+    logger.info(f"数据将被切分为 {len(split_data)} 个片段进行去噪。")
+    denoised_segments = denoise_with_model(split_data, model)
+    denoised = concatenate(denoised_segments)
+
+    final_len = len(denoised)
+    metrics = calculate_metrics(noisy[:final_len], original[:final_len], denoised)
+
+    downsampled_input = downsample_data(noisy[:final_len])
+    downsampled_feature = downsample_data(denoised)
+    downsampled_original = downsample_data(original[:final_len])
+
+    return {
+        "input_signal": downsampled_input,
+        "extracted_feature": downsampled_feature,
+        "original_signal": downsampled_original,
+        "metrics": metrics
+    }
+
+
+# 注意：您需要确保 split, normalize, denoise_with_model, concatenate,
+# calculate_metrics, 和 downsample_data 这些辅助函数在您的代码中是可用的。
+# 这里我假设 split 函数可以接收 sample_length 参数。
+def split(data, sample_length=10000):
+    result_data = []
+    num_segments = len(data) // sample_length
+    for i in range(num_segments):
+        start_idx = i * sample_length
+        end_idx = (i + 1) * sample_length
+        result_data.append(data[start_idx:end_idx])
+    return np.array(result_data)
+
+
+@app.post("/api/device/connect", tags=["设备管理"])
+def connect_device_api():
+    logger.info("--- 设备连接接口 /api/device/connect 被成功调用了！ ---")
+    global GLOBAL_DEVICE_HANDLE
+    if GLOBAL_DEVICE_HANDLE != -1:
+        logger.warning("设备已连接，无需重复连接。")
+        return {"status": "success", "message": "设备已连接，句柄有效。"}
+
+    try:
+        logger.info("正在尝试以网络方式连接设备...")
+        status_net = sm_open_networked_device(SM_ADDR_ANY, SM_DEFAULT_ADDR, SM_DEFAULT_PORT)
+
+        if status_net.get("status") == 0:
+            GLOBAL_DEVICE_HANDLE = status_net["device"]
+            logger.info(f"网络设备连接成功，句柄: {GLOBAL_DEVICE_HANDLE}")
+            return {"status": "success", "message": "网络设备连接成功。"}
+
+        logger.warning(f"网络连接失败 (代码: {status_net.get('status')})，正在尝试以USB方式连接...")
+        status_usb = sm_open_device()
+
+        if status_usb.get("status") == 0:
+            GLOBAL_DEVICE_HANDLE = status_usb["device"]
+            logger.info(f"USB设备连接成功，句柄: {GLOBAL_DEVICE_HANDLE}")
+            return {"status": "success", "message": "USB设备连接成功。"}
+
+        error_msg = f"所有连接方式均失败。网络错误码: {status_net.get('status')}, USB错误码: {status_usb.get('status')}"
+        logger.error(error_msg)
+        raise HTTPException(status_code=500, detail=error_msg)
+
+    except Exception as e:
+        logger.error(f"设备连接过程中发生未知异常: {e}", exc_info=True)
+        GLOBAL_DEVICE_HANDLE = -1
+        if isinstance(e, HTTPException):
+            raise e
+        raise HTTPException(status_code=500, detail=f"设备连接时发生内部错误: {str(e)}")
+
+
+@app.post("/api/device/disconnect", tags=["设备管理"])
+def disconnect_device_api():
+    global GLOBAL_DEVICE_HANDLE
+    if GLOBAL_DEVICE_HANDLE == -1:
+        return {"status": "success", "message": "设备未连接。"}
+    try:
+        sm_close_device(GLOBAL_DEVICE_HANDLE)
+        logger.info(f"设备句柄 {GLOBAL_DEVICE_HANDLE} 已断开。")
+        GLOBAL_DEVICE_HANDLE = -1
+        return {"status": "success", "message": "设备断开成功。"}
+    except Exception as e:
+        logger.error(f"设备断开失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"设备断开失败: {e}")
+
+
+@app.post("/api/rigol/connect", tags=["示波器采集"])
+def connect_rigol_device(request: RigolConnectionRequest):
+    if not RIGOL_DEVICE_INSTANCE:
+        raise HTTPException(status_code=500, detail="pyvisa库未安装或初始化失败，无法使用示波器功能。")
+    try:
+        message = RIGOL_DEVICE_INSTANCE.device_open(request.ip)
+        return {"status": "connected", "message": message}
+    except Exception as e:
+        logger.error(f"连接 Rigol 示波器失败: {e}", exc_info=True)
+        if isinstance(e, HTTPException):
+            raise e
+        raise HTTPException(status_code=500, detail=f"连接示波器失败: {str(e)}")
+
+
+@app.post("/api/rigol/disconnect", tags=["示波器采集"])
+def disconnect_rigol_device():
+    if not RIGOL_DEVICE_INSTANCE:
+        return {"status": "success", "message": "设备本就未连接或未初始化。"}
+    try:
+        message = RIGOL_DEVICE_INSTANCE.device_close()
+        return {"status": "disconnected", "message": message}
+    except Exception as e:
+        logger.error(f"断开 Rigol 示波器连接失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"断开连接失败: {str(e)}")
+
+
+@app.get("/api/rigol/status", tags=["示波器采集"])
+def get_rigol_status():
+    if not RIGOL_DEVICE_INSTANCE:
+        return {"status": "disconnected", "message": "示波器服务未初始化。"}
+    if RIGOL_DEVICE_INSTANCE.scope:
+        return {"status": "connected", "ip": RIGOL_DEVICE_INSTANCE.ip, "message": "设备已连接"}
+    else:
+        return {"status": "disconnected", "message": "设备未连接"}
+
+
+@app.post("/api/rigol/capture", tags=["示波器采集"])
+def capture_from_rigol(request: RigolCaptureRequest):
+    if not RIGOL_DEVICE_INSTANCE:
+        raise HTTPException(status_code=500, detail="示波器服务未初始化。")
+
+    final_sample_depth = None
+
+    if request.duration_s is not None:
+        required_points = request.duration_s * request.sample_rate
+
+        sorted_depths = sorted(RIGOL_DEVICE_INSTANCE.sample_depth_map.items(), key=lambda item: item[1])
+
+        chosen_depth_key = None
+        for depth_key, depth_value in sorted_depths:
+            if depth_value >= required_points:
+                chosen_depth_key = depth_key
+                break
+
+        if chosen_depth_key is None:
+            max_depth_val = sorted_depths[-1][1] if sorted_depths else 0
+            raise HTTPException(
+                status_code=400,
+                detail=f"请求的采集时长和采样率组合所需点数 ({required_points:.0f}) 超过了示波器最大存储深度 ({max_depth_val:.0f})。"
+            )
+
+        final_sample_depth = chosen_depth_key
+        logger.info(
+            f"根据时长 {request.duration_s}s 和采样率 {request.sample_rate / 1e6:.2f}MSa/s 计算出所需点数: {required_points:.0f}。自动选择的最佳存储深度为: {final_sample_depth}。")
+
+    elif request.sample_depth is not None:
+        final_sample_depth = request.sample_depth
+        logger.info(f"使用用户指定的存储深度: {final_sample_depth}。")
+    else:
+        raise HTTPException(status_code=400, detail="请求体中必须提供 'duration_s' 或 'sample_depth' 参数之一。")
+
+    capture_result = RIGOL_DEVICE_INSTANCE.storage_waveform(
+        channel=request.channel,
+        sample_depth=final_sample_depth,
+        sample_rate=request.sample_rate,
+        filename=request.filename
+    )
+
+    return {
+        "status": "success",
+        "message": f"波形数据已成功保存到 {capture_result['file_path']}",
+        "file_path": capture_result['file_path'],
+        "channels_captured": capture_result['channels_captured']
+    }
+
+
+@app.post("/api/capture/start", tags=["采集控制"], status_code=202)
+def start_capture_task(params: CaptureParams):
+    task_id = f"task_{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
+    TASK_MANAGER[task_id] = {
+        'status': 'running', 'progress': 0, 'message': '任务已启动...',
+        'stop_event': threading.Event(),
+        'params': params.model_dump()
+    }
+    thread = threading.Thread(target=capture_worker, args=(task_id, params))
+    thread.start()
+    return {"status": "accepted", "message": "采集任务已启动", "task_id": task_id}
+
+
+@app.get("/api/capture/status/{task_id}", tags=["采集控制"])
+def get_task_status(task_id: str):
+    task = TASK_MANAGER.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到指定的任务ID")
+
+    response_data = {
+        key: value
+        for key, value in task.items()
+        if not isinstance(value, threading.Event)
+    }
+    return response_data
+
+
+@app.post("/api/feature/extract", tags=["特征提取"], response_model=FeatureExtractResponse)
+def extract_features(request: FeatureExtractRequest):
+    try:
+        file_path = request.file_path
+        if not os.path.exists(file_path):
+            raise HTTPException(status_code=404, detail=f"文件不存在: {file_path}")
+
+        try:
+            data = np.fromfile(file_path, dtype=np.float32)
+            logger.info(f"成功读取文件: {file_path}, 数据长度: {len(data)}")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"文件读取失败: {str(e)}")
+
+        data_time = data[::2]
+        if len(data_time) == 0:
+            raise HTTPException(status_code=400, detail="提取时间序列数据失败，数据长度为0")
+
+        if request.medium in ['电力线', 'VGA线']:
+            data_time = data_time[:80000 * 12:12]
+            logger.info(f"{request.medium}数据下采样后长度: {len(data_time)}")
+
+        medium = request.medium
+        win_size = request.win_size
+        if win_size is None:
+            medium_win_map = {
+                '被复线': 64, '网线': 200, '串行通信线': 512, '电力线': 400, 'VGA线': 400
+            }
+            if medium not in medium_win_map:
+                raise HTTPException(status_code=400,
+                                    detail=f"不支持的介质类型: {medium}，支持的类型: {list(medium_win_map.keys())}")
+            win_size = medium_win_map[medium]
+        logger.info(f"使用窗口大小: {win_size}, 介质类型: {medium}")
+
+        feature_array = data_feature(data_time, win_size)
+        if len(feature_array) == 0:
+            raise HTTPException(status_code=400,
+                                detail=f"特征计算失败，窗口数量为0（数据长度: {len(data_time)}, 窗口大小: {win_size}）")
+
+        return FeatureExtractResponse(
+            status="success",
+            message=f"特征提取成功（窗口数量: {len(feature_array)}）",
+            file_path=file_path,
+            medium=medium,
+            win_size=win_size,
+            data_length=len(data_time),
+            feature_count=len(feature_array),
+            features=feature_array.tolist()
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"特征提取失败: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"特征提取失败: {str(e)}")
+
+
+@app.post("/api/feature/medium", tags=["特征提取"], response_model=MediumFeatureResponse)
+def get_medium_features(request: FeatureExtractRequest):
+    try:
+        feature_response = extract_features(request)
+
+        medium_feature_map = {
+            '被复线': ['峰峰值', '裕度因子', '标准差'],
+            '网线': ['峰峰值', '波形因子', '峰值因子'],
+            '串行通信线': ['标准差', '均方根', '整流平均值'],
+            '电力线': ['方根幅值', '峭度', '波形因子'],
+            'VGA线': ['方根幅值', '峭度', '波形因子']
+        }
+
+        if request.medium not in medium_feature_map:
+            raise HTTPException(status_code=400, detail=f"不支持的介质类型: {request.medium}")
+
+        selected_feature_names = medium_feature_map[request.medium]
+        all_feature_names = [
+            '均值', '方差', '偏度', '峭度', '标准差', '均方根', '方根幅值',
+            '整流平均值', '峰峰值', '波形因子', '峰值因子', '裕度因子', '脉冲因子'
+        ]
+
+        feature_indices = [all_feature_names.index(name) for name in selected_feature_names]
+        selected_features = [
+            [window_features[i] for i in feature_indices]
+            for window_features in feature_response.features
+        ]
+
+        return MediumFeatureResponse(
+            status="success",
+            message=f"成功筛选出 {request.medium} 的特征",
+            file_path=feature_response.file_path,
+            medium=feature_response.medium,
+            selected_features=selected_feature_names,
+            feature_values=selected_features
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"介质特征筛选失败: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"介质特征筛选失败: {str(e)}")
+
+
+@app.post("/api/grad_cam/analyze", tags=["Grad-CAM分析"], response_model=GradCAMResponse)
+def analyze_grad_cam(request: GradCAMRequest):
+    try:
+        if request.modelType not in MODEL_PROCESSORS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的模型类型: {request.modelType}，支持类型: {list(MODEL_PROCESSORS.keys())}"
+            )
+
+        if not os.path.exists(request.filePath):
+            raise HTTPException(status_code=404, detail=f"文件不存在: {request.filePath}")
+
+        processor = MODEL_PROCESSORS[request.modelType]
+        result_data_np = processor(request.filePath)
+
+        if not all(key in result_data_np for key in ["input_signal", "original_signal", "cam_curve"]):
+            raise HTTPException(status_code=500, detail=f"{request.modelType}模型返回格式异常")
+
+        grad_cam_result = GradCAMResult(
+            input_signal={
+                "data": result_data_np["input_signal"].tolist(),
+                "length": len(result_data_np["input_signal"])
+            },
+            original_signal={
+                "data": result_data_np["original_signal"].tolist(),
+                "length": len(result_data_np["original_signal"])
+            },
+            cam_curve={
+                "data": result_data_np["cam_curve"].tolist(),
+                "length": len(result_data_np["cam_curve"])
+            }
+        )
+
+        return GradCAMResponse(
+            status="success",
+            message=f"{request.modelType}模型Grad-CAM分析完成",
+            modelType=request.modelType,
+            result=grad_cam_result,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Grad-CAM分析失败: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"处理失败: {str(e)}")
+
+
+task_status: Dict[str, dict] = {}
+
+
+class ProgressTracker:
+    def __init__(self, task_id: str, total_files: int):
+        self.task_id = task_id
+        self.total_files = total_files
+        self.current_file = 0
+        self.current_slice = 0
+        self.total_slices = 0
+        self.status = "processing"
+        self.message = "开始分析..."
+        self.start_time = datetime.now()
+        self.update_status()
+
+    def update_status(self):
+        progress = {
+            "task_id": self.task_id,
+            "percentage": self.calculate_percentage(),
+            "current_file": self.current_file,
+            "total_files": self.total_files,
+            "current_slice": self.current_slice,
+            "total_slices": self.total_slices,
+            "status": self.status,
+            "message": self.message,
+            "elapsed_time": int((datetime.now() - self.start_time).total_seconds())
+        }
+        task_status[self.task_id] = progress
+
+    def calculate_percentage(self):
+        if self.total_files == 0:
+            return 0
+        file_progress = (self.current_file / self.total_files) * 100
+        if self.total_slices > 0 and self.current_file < self.total_files:
+            slice_progress = (self.current_slice / self.total_slices) * (100 / self.total_files)
+            return min(99, int(file_progress + slice_progress))
+        return int(file_progress)
+
+    def set_file_progress(self, file_index: int, message: str = None):
+        self.current_file = file_index
+        self.current_slice = 0
+        self.total_slices = 0
+        if message:
+            self.message = message
+        self.update_status()
+
+    def set_slice_progress(self, slice_index: int, total_slices: int, message: str = None):
+        self.current_slice = slice_index
+        self.total_slices = total_slices
+        if message:
+            self.message = message
+        self.update_status()
+
+    def set_completed(self, message: str = "分析完成"):
+        self.status = "completed"
+        self.message = message
+        self.current_file = self.total_files
+        self.percentage = 100
+        self.update_status()
+
+    def set_error(self, message: str):
+        self.status = "error"
+        self.message = message
+        self.update_status()
+
+
+@app.get("/progress/{task_id}")
+async def get_progress(task_id: str):
+    if task_id not in task_status:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task_status[task_id]
+
+
+# @app.post("/predict/cable_type_batch", response_model=List[Layer1ResponseItem], tags=["分类识别"])
+# async def predict_cable_type_batch(request: BatchRequest):
+#     model = MODELS.get('layer1_cable_type')
+#     if model is None:
+#         raise HTTPException(status_code=500, detail="第一层分类模型未加载")
+#
+#     SLICE_LENGTH = 10000
+#     results = []
+#
+#     for path in request.iq_file_paths:
+#         try:
+#             data = np.fromfile(path, dtype='float32')
+#             data_I = data[0::2]
+#             data_Q = data[1::2]
+#
+#             min_len = min(len(data_I), len(data_Q))
+#             if min_len < SLICE_LENGTH:
+#                 raise ValueError(f"文件长度不足，至少需要{SLICE_LENGTH * 2}个采样点")
+#
+#             data_I_norm = normalized(data_I)
+#             data_Q_norm = normalized(data_Q)
+#             fft_data = time2fft(data_I_norm, data_Q_norm)
+#
+#             total_slices = len(fft_data) // SLICE_LENGTH
+#             if total_slices == 0:
+#                 raise ValueError(f"数据量不足以生成一个切片（需要 {SLICE_LENGTH} 点，实际 {len(fft_data)} 点）")
+#
+#             type_counter = Counter()
+#             for i in range(total_slices):
+#                 start = i * SLICE_LENGTH
+#                 end = start + SLICE_LENGTH
+#                 slice_data = fft_data[start:end]
+#                 input_tensor = torch.from_numpy(slice_data).reshape(1, 1, -1).to(torch.float32)
+#
+#                 with torch.no_grad():
+#                     prediction = model(input_tensor)
+#                     probs = F.softmax(prediction, dim=1)
+#
+#                 pred_class_idx = probs.argmax(dim=1).item()
+#                 pred_class_name = CABLE_TYPE_MAPPING.get(pred_class_idx, "其他类")
+#                 type_counter[pred_class_name] += 1
+#
+#             sorted_types = list(CABLE_TYPE_MAPPING.values())
+#             type_counts = {cable_type: type_counter.get(cable_type, 0) for cable_type in sorted_types}
+#             final_prediction = max(type_counts, key=type_counts.get) if type_counts else "其他类"
+#
+#             result = {
+#                 "file_path": path,
+#                 "total_slices": total_slices,
+#                 "final_prediction": final_prediction,
+#                 "type_counts": type_counts
+#             }
+#             results.append(result)
+#
+#         except Exception as e:
+#             logger.error(f"处理文件 {path} 时发生错误: {e}", exc_info=True)
+#             results.append({
+#                 "file_path": path,
+#                 "error": str(e),
+#                 "total_slices": 0,
+#                 "final_prediction": "分析失败",
+#                 "type_counts": {}
+#             })
+#     return results
+
+# [MODIFIED] This endpoint is rewritten to align with the training data process.
+@app.post("/predict/cable_type_batch", response_model=List[Layer1ResponseItem], tags=["分类识别"])
+async def predict_cable_type_batch(request: BatchRequest):
+    """
+    Batch predict the cable type for I/Q files.
+    This version is corrected to ensure the data processing flow is
+    identical to the training process.
+    """
+    model = MODELS.get('layer1_cable_type')
+    if model is None:
+        raise HTTPException(status_code=500, detail="First-layer classification model is not loaded")
+
+    # --- Parameters: Must be strictly consistent with training ---
+    # The length of the raw I/Q signal segment used for FFT during training
+    RAW_CHUNK_SIZE = 80000
+    # The final input sample length that the model receives
+    MODEL_INPUT_LENGTH = 10000
+
+    results = []
+
+    for path in request.iq_file_paths:
+        try:
+            type_counter = Counter()
+            total_model_samples = 0  # Count the total number of samples fed into the model
+
+            # Use `with open` to read the file chunk by chunk, avoiding memory overflow
+            with open(path, 'rb') as f:
+                while True:
+                    # Read one data chunk of the same size as used in training (80,000 I + 80,000 Q)
+                    raw_chunk_data = np.fromfile(f, dtype='float32', count=RAW_CHUNK_SIZE * 2)
+
+                    # If the read chunk is empty or incomplete, processing is finished
+                    if raw_chunk_data.size < RAW_CHUNK_SIZE * 2:
+                        break
+
+                    # --- Within this 80k chunk, perform the exact same processing as in training ---
+                    data_I = raw_chunk_data[0::2]
+                    data_Q = raw_chunk_data[1::2]
+
+                    # 1. Normalization
+                    data_I_norm = normalized(data_I)
+                    data_Q_norm = normalized(data_Q)
+
+                    # 2. Perform FFT on the 80k data to get an 80k spectrum
+                    fft_data_80k = time2fft(data_I_norm, data_Q_norm)
+
+                    # 3. Split the 80k spectrum into 10k samples that the model can accept
+                    num_slices_in_chunk = len(fft_data_80k) // MODEL_INPUT_LENGTH
+                    total_model_samples += num_slices_in_chunk
+
+                    for i in range(num_slices_in_chunk):
+                        start = i * MODEL_INPUT_LENGTH
+                        end = start + MODEL_INPUT_LENGTH
+                        slice_data = fft_data_80k[start:end]
+
+                        input_tensor = torch.from_numpy(slice_data).reshape(1, 1, -1).to(torch.float32)
+
+                        # Use the model for prediction
+                        with torch.no_grad():
+                            prediction = model(input_tensor)
+                            probs = F.softmax(prediction, dim=1)
+
+                        pred_class_idx = probs.argmax(dim=1).item()
+                        pred_class_name = CABLE_TYPE_MAPPING.get(pred_class_idx, "其他类")
+                        # Accumulate the prediction count for each class
+                        type_counter[pred_class_name] += 1
+
+            if total_model_samples == 0:
+                raise ValueError(f"File {path} is too small to generate any valid prediction samples.")
+
+            # --- Vote to get the final result ---
+            # Ensure all possible classes are in the result for consistent frontend display
+            sorted_types = list(CABLE_TYPE_MAPPING.values())
+            type_counts = {cable_type: type_counter.get(cable_type, 0) for cable_type in sorted_types}
+
+            # Choose the class with the most votes from the counted categories
+            if type_counter:
+                final_prediction = type_counter.most_common(1)[0][0]
+            else:  # Fallback logic, should not normally be triggered
+                final_prediction = "其他类"
+
+            result = {
+                "file_path": path,
+                "total_slices": total_model_samples,  # Now more accurately named total_samples
+                "final_prediction": final_prediction,
+                "type_counts": type_counts
+            }
+            results.append(result)
+
+        except Exception as e:
+            logger.error(f"Error processing file {path}: {e}", exc_info=True)
+            results.append({
+                "file_path": path,
+                "error": str(e),
+                "total_slices": 0,
+                "final_prediction": "分析失败",
+                "type_counts": {}
+            })
+
+    return results
+
+
+@app.get("/results/{task_id}", tags=["分类识别"])
+async def get_results(task_id: str):
+    if task_id not in task_status:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    task_info = task_status[task_id]
+    if task_info["status"] != "completed":
+        if task_info["status"] == "error":
+            raise HTTPException(status_code=400, detail=f"任务失败: {task_info.get('message', '未知错误')}")
+        else:
+            raise HTTPException(status_code=400, detail="任务尚未完成")
+
+    return task_info.get("results", [])
+
+
+# def _process_batch_prediction(task_id: str, request: BatchRequest):
+#     model = MODELS.get('layer1_cable_type')
+#     if model is None:
+#         task_status[task_id] = {
+#             "task_id": task_id, "status": "error", "message": "第一层分类模型未加载",
+#             "percentage": 0, "elapsed_time": 0
+#         }
+#         return
+#
+#     SLICE_LENGTH = 10000
+#     results = []
+#     total_files = len(request.iq_file_paths)
+#     progress = ProgressTracker(task_id, total_files)
+#
+#     for file_index, path in enumerate(request.iq_file_paths):
+#         try:
+#             progress.set_file_progress(
+#                 file_index + 1,
+#                 f"正在处理文件 {file_index + 1}/{total_files}: {Path(path).name}"
+#             )
+#
+#             data = np.fromfile(path, dtype='float32')
+#             data_I, data_Q = data[0::2], data[1::2]
+#             if min(len(data_I), len(data_Q)) < SLICE_LENGTH:
+#                 raise ValueError(f"文件长度不足")
+#
+#             fft_data = time2fft(normalized(data_I), normalized(data_Q))
+#             total_slices = len(fft_data) // SLICE_LENGTH
+#             type_counter = Counter()
+#
+#             for i in range(total_slices):
+#                 slice_data = fft_data[i * SLICE_LENGTH:(i + 1) * SLICE_LENGTH]
+#                 input_tensor = torch.from_numpy(slice_data).reshape(1, 1, -1).to(torch.float32)
+#                 with torch.no_grad():
+#                     probs = F.softmax(model(input_tensor), dim=1)
+#                 pred_class_name = CABLE_TYPE_MAPPING.get(probs.argmax(dim=1).item(), "其他类")
+#                 type_counter[pred_class_name] += 1
+#                 if i % 20 == 0:
+#                     progress.set_slice_progress(i + 1, total_slices)
+#
+#             sorted_types = list(CABLE_TYPE_MAPPING.values())
+#             type_counts = {t: type_counter.get(t, 0) for t in sorted_types}
+#             final_prediction = max(type_counts, key=type_counts.get) if type_counts else "其他类"
+#             results.append({
+#                 "file_path": path, "total_slices": total_slices,
+#                 "final_prediction": final_prediction, "type_counts": type_counts
+#             })
+#         except Exception as e:
+#             progress.set_error(f"文件 {file_index + 1} 处理失败: {str(e)}")
+#             results.append({
+#                 "file_path": path, "error": str(e), "total_slices": 0,
+#                 "final_prediction": "分析失败", "type_counts": {}
+#             })
+#             continue
+#
+#     progress.set_completed(f"所有文件处理完成，共处理 {total_files} 个文件")
+#     task_status[task_id]["results"] = results
+
+
+@app.post("/process_batch/serial", response_model=Layer2Response, tags=["分类识别"])
+async def process_serial_batch(request: BatchRequest):
+    serial_model = MODELS.get('layer2_serial')
+    if serial_model is None:
+        raise HTTPException(status_code=500, detail="串行线波特率识别模型未加载")
+
+    logger.info(f"收到串行线批量处理请求，文件数: {len(request.iq_file_paths)}")
+    try:
+        svg_filepath = generate_serial_svg(request.iq_file_paths, serial_model, OUTPUT_DIR)
+        if svg_filepath is None:
+            raise HTTPException(status_code=400, detail="处理失败，没有生成任何结果图。")
+
+        with open(svg_filepath, "rb") as f:
+            svg_bytes = f.read()
+        svg_base64_content = base64.b64encode(svg_bytes).decode("utf-8")
+        logger.info(f"串行线处理完成，SVG已编码为Base64。")
+
+        return Layer2Response(
+            svg_content=svg_base64_content,
+            message=f"成功处理 {len(request.iq_file_paths)} 个串行线样本。"
+        )
+    except Exception as e:
+        logger.error(f"处理串行线样本时发生错误: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"处理串行线样本失败: {str(e)}")
+
+
+@app.post("/process_batch/network", response_model=Layer2Response, tags=["分类识别"])
+async def process_network_batch(request: BatchRequest):
+    network_model = MODELS.get('layer2_network')
+    if network_model is None:
+        raise HTTPException(status_code=500, detail="网线协议识别模型未加载")
+
+    logger.info(f"收到网线批量处理请求，文件数: {len(request.iq_file_paths)}")
+    try:
+        svg_filepath = generate_network_svg(request.iq_file_paths, network_model, OUTPUT_DIR)
+        if svg_filepath is None:
+            raise HTTPException(status_code=400, detail="处理失败，没有生成任何结果图。")
+
+        with open(svg_filepath, "rb") as f:
+            svg_bytes = f.read()
+        svg_base64_content = base64.b64encode(svg_bytes).decode("utf-8")
+        logger.info(f"网线处理完成，SVG已编码为Base64。")
+
+        return Layer2Response(
+            svg_content=svg_base64_content,
+            message=f"成功处理 {len(request.iq_file_paths)} 个网线样本。"
+        )
+    except Exception as e:
+        logger.error(f"处理网线样本时发生错误: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"处理网线样本失败: {str(e)}")
+
+
+@app.post("/process_batch/bfx", response_model=Layer2Response, tags=["分类识别"])
+async def process_bfx_batch(request: BatchRequest):
+    bfx_model = MODELS.get('layer2_bfx')
+    if bfx_model is None:
+        raise HTTPException(status_code=500, detail="被复线识别模型未加载")
+
+    logger.info(f"收到被复线批量处理请求，文件数: {len(request.iq_file_paths)}")
+    try:
+        svg_filepath = generate_bfx_svg(request.iq_file_paths, bfx_model, OUTPUT_DIR)
+        if svg_filepath is None:
+            raise HTTPException(status_code=400, detail="处理失败，没有生成任何结果图。")
+
+        with open(svg_filepath, "rb") as f:
+            svg_bytes = f.read()
+        svg_base64_content = base64.b64encode(svg_bytes).decode("utf-8")
+        logger.info(f"被复线处理完成，SVG已编码为Base64。")
+
+        return Layer2Response(
+            svg_content=svg_base64_content,
+            message=f"成功处理 {len(request.iq_file_paths)} 个被复线样本。"
+        )
+    except Exception as e:
+        logger.error(f"处理被复线样本时发生错误: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"处理被复线样本失败: {str(e)}")
+
+
+@app.post("/predict/vga", response_model=Layer2Response, tags=["分类识别"])
+async def process_vga_batch(request: BatchRequest):
+    logger.info(f"收到VGA批量处理请求，文件数: {len(request.iq_file_paths)}")
+    placeholder_svg = """
+    <svg width="400" height="300" xmlns="http://www.w3.org/2000/svg">
+        <rect width="100%" height="100%" fill="#f0f0f0"/>
+        <text x="200" y="150" text-anchor="middle" font-family="Arial" font-size="16" fill="#666">VGA信号分析功能</text>
+        <text x="200" y="180" text-anchor="middle" font-family="Arial" font-size="14" fill="#666">即将推出，敬请期待</text>
+    </svg>
+    """
+    svg_base64_content = base64.b64encode(placeholder_svg.encode("utf-8")).decode("utf-8")
+    return Layer2Response(
+        svg_content=svg_base64_content,
+        message=f"VGA分析功能开发中，已处理 {len(request.iq_file_paths)} 个样本的占位响应。"
+    )
+
+
+@app.post("/api/feature_extraction/extract", tags=["可解释特征提取"], response_model=FeatureExtractionResponse)
+def feature_extraction(request: FeatureExtractionRequest):
+    try:
+        model = FEATURE_MODELS.get(request.modelType)
+        if model is None:
+            raise HTTPException(status_code=400, detail=f"不支持或未成功加载的模型类型: {request.modelType}")
+
+        result_data = process_feature_extraction(request.filePath, model)
+
+        extraction_result = FeatureExtractionResult(
+            input_signal=SignalData(data=result_data["input_signal"].tolist(), length=len(result_data["input_signal"])),
+            extracted_feature=SignalData(data=result_data["extracted_feature"].tolist(),
+                                         length=len(result_data["extracted_feature"])),
+            original_signal=SignalData(data=result_data["original_signal"].tolist(),
+                                       length=len(result_data["original_signal"])),
+            metrics=MetricsComparison(
+                before=MetricsData(**result_data["metrics"]["before"]),
+                after=MetricsData(**result_data["metrics"]["after"])
+            )
+        )
+        return FeatureExtractionResponse(
+            message=f"{request.modelType}模型特征提取完成",
+            modelType=request.modelType,
+            result=extraction_result
+        )
+    except (FileNotFoundError, ValueError) as e:
+        logger.warning(f"处理请求时发生已知错误: {str(e)}")
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"特征提取时发生未知错误: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"处理失败，发生内部错误: {str(e)}")
+
+
+class KGRequest(BaseModel):
+    source_name: str
+
+
+class KGAnswer(BaseModel):
+    explain: str
+
+
+class KGSourceList(BaseModel):
+    sources: List[str]
+
+
+@app.get("/kg/sources", response_model=KGSourceList, tags=["知识图谱接口"])
+async def get_sources():
+    if not KG_driver:
+        raise HTTPException(status_code=503, detail="知识图谱服务不可用")
+    try:
+        sources = KG_driver.get_all_leakage_sources()
+        return KGSourceList(sources=sources)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取泄漏源列表失败: {str(e)}")
+
+
+@app.post("/kg/file_KGAnalyze", response_model=KGAnswer, tags=["知识图谱接口"])
+async def file_KGanalyze(request: KGRequest):
+    if not KG_driver:
+        raise HTTPException(status_code=503, detail="知识图谱服务不可用")
+    try:
+        result = KG_driver.KGAnalyze(request.source_name)
+        return KGAnswer(explain=result)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"使用知识图谱分析信号失败: {str(e)}")
+
+
+@app.post("/kg/text_KGAnalyze", response_model=KGAnswer, tags=["知识图谱接口"])
+async def text_KGanalyze(request: KGRequest):
+    if not KG_driver:
+        raise HTTPException(status_code=503, detail="知识图谱服务不可用")
+    try:
+        if not request.source_name:
+            raise HTTPException(status_code=400, detail=f"请输入文本！")
+
+        words = jieba.lcut(request.source_name)
+        unique_words = set(words)
+        matched_words = [word for word in unique_words if word in KG_driver.dict_set]
+
+        if matched_words:
+            result_parts = []
+            for name in matched_words:
+                analysis = KG_driver.KGAnalyze2(name)
+                explanation = KG_driver.find_explain(name)
+                result_parts.append(f"{analysis}\n{explanation}")
+
+            final_result = "\n----------------------------------------------------\n".join(result_parts)
+            return KGAnswer(explain=final_result)
+
+        return KGAnswer(explain="抱歉，知识图谱中暂未更新此内容")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"使用知识图谱分析文本失败: {str(e)}")
+
+
+if __name__ == "__main__":
+    TASK_MANAGER.clear()
+    logger.info("服务器启动，任务管理器已清空。")
+    uvicorn.run(app, host="localhost", port=5000)
+# http://127.0.0.1:500

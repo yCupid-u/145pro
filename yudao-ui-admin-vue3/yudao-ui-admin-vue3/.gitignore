@@ -1,0 +1,13 @@
+node_modules
+.DS_Store
+dist
+dist-ssr
+/dist*
+pnpm-debug
+pnpm-debug.log*
+.pnpm-debug.log*
+.env.local
+.env.*.local
+auto-*.d.ts
+.idea
+.history

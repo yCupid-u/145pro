@@ -1,0 +1,14 @@
+*.iq
+*.pth
+*.pt
+*.h5
+*.ckpt
+*.csv
+*.log
+*.npy
+*.npz
+iq_data/
+outputs/
+tangni/training/
+__pycache__/
+.venv/
